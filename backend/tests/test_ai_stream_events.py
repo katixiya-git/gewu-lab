@@ -78,6 +78,19 @@ def _tool_result(payload, name="propose_booking"):
     return "updates", {"tools": {"messages": [message]}}
 
 
+def _route(intent="booking", confidence=0.93):
+    return "updates", {
+        "router": {
+            "route": {
+                "intent": intent,
+                "label": "办理预约",
+                "confidence": confidence,
+                "reason": "用户明确说要预约",
+            }
+        }
+    }
+
+
 async def test_events_are_numbered_from_one(monkeypatch):
     _install_agent(monkeypatch, ScriptedAgent([_token("你好"), _token("，在的")]))
 
@@ -160,6 +173,61 @@ class StubService:
         yield {"type": "user_message", "content": message, "seq": 1}
         yield {"type": "token", "content": "好的", "seq": 2}
         yield {"type": "done", "seq": 3}
+
+
+async def test_route_event_comes_before_the_first_token(monkeypatch):
+    """路由结论要赶在第一个字之前送到，前端才能立刻显示「办理预约」标签。"""
+    _install_agent(monkeypatch, ScriptedAgent([_route(), _token("好的"), _token("我来查")]))
+
+    events = await _collect(user_id=7, user_name="张三")
+    types = [event["type"] for event in events]
+
+    assert types[0] == "user_message"
+    assert types[1] == "route"
+    assert types.index("route") < types.index("token")
+    route = events[1]
+    assert route["intent"] == "booking"
+    assert route["label"] == "办理预约"
+    assert route["confidence"] == 0.93
+    # reason 是给日志看的，不进事件
+    assert "reason" not in route
+
+
+async def test_nested_branch_updates_still_emit_tool_events(monkeypatch):
+    """分支是子图，updates 会多包一层节点名——老的扁平解析会漏掉工具事件。"""
+    payload = {"ok": True, "errors": [], "conflict": False, "card": CARD}
+    message = AIMessage("", tool_calls=[{"name": "propose_booking", "args": {}, "id": "c1"}])
+    nested_call = ("updates", {"booking": {"agent": {"messages": [message]}}})
+    nested_result = (
+        "updates",
+        {
+            "booking": {
+                "tools": {
+                    "messages": [
+                        ToolMessage(
+                            content=json.dumps(payload, ensure_ascii=False),
+                            name="propose_booking",
+                            tool_call_id="c1",
+                        )
+                    ]
+                }
+            }
+        },
+    )
+    _install_agent(
+        monkeypatch,
+        ScriptedAgent([_route(), nested_call, nested_result, _token("预约单已生成")]),
+    )
+
+    events = await _collect(user_id=7, user_name="张三")
+    types = [event["type"] for event in events]
+
+    assert "tool_call" in types
+    assert "tool" in types
+    assert "booking_card" in types
+    assert types.index("tool_call") < types.index("tool") < types.index("booking_card")
+    card = next(event for event in events if event["type"] == "booking_card")["card"]
+    assert card["labName"] == "人工智能实验室"
 
 
 async def test_route_emits_text_event_stream():
