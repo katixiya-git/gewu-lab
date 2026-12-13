@@ -1,17 +1,21 @@
-"""知识库检索服务与接口单测：全部用 FakeEmbedder / FakeStore，不连真实 Redis 与外网。"""
+"""知识库检索服务与接口单测：全部用 FakeEmbedder / FakeStore，不连真实 Milvus 与外网。"""
 
 import pytest
-from fastapi import FastAPI, HTTPException
-from httpx import ASGITransport, AsyncClient
 
-from app.ai.client import AiNotConfiguredError
-from app.api.deps import get_current_user, get_knowledge_service
-from app.api.routes.knowledge import router as knowledge_router
-from app.config import Settings
-from app.core.exceptions import register_exception_handlers
-from app.knowledge.embedding import EmbeddingError
-from app.schemas.knowledge import KnowledgeHitOut
-from app.services.knowledge_service import IndexEmptyError, KnowledgeService, get_kb_store
+pytest.importorskip("pymilvus", reason="app.knowledge.store 依赖 pymilvus")
+
+from fastapi import FastAPI, HTTPException  # noqa: E402
+from httpx import ASGITransport, AsyncClient  # noqa: E402
+
+from app.ai.client import AiNotConfiguredError  # noqa: E402
+from app.api.deps import get_current_user, get_knowledge_service  # noqa: E402
+from app.api.routes.knowledge import router as knowledge_router  # noqa: E402
+from app.config import Settings  # noqa: E402
+from app.core.exceptions import register_exception_handlers  # noqa: E402
+from app.knowledge.embedding import EmbeddingError  # noqa: E402
+from app.knowledge.store import KbStoreError  # noqa: E402
+from app.schemas.knowledge import KnowledgeHitOut  # noqa: E402
+from app.services.knowledge_service import IndexEmptyError, KnowledgeService, get_kb_store  # noqa: E402
 
 
 class FakeEmbedder:
@@ -21,16 +25,32 @@ class FakeEmbedder:
 
 
 class FakeStore:
+    """顶替 MilvusKbStore：只实现服务层用到的 count / search。"""
+
     def __init__(self, count=2):
         self._count = count
-        self.last_query = None
+        self.last_call = None
 
     async def count(self):
         return self._count
 
-    async def search(self, vector, top_k, min_similarity):
-        self.last_query = (top_k, min_similarity)
-        return [{"doc_id": "d", "doc_title": "T", "section": "s", "content": "c", "similarity": 0.9}]
+    async def search(self, vector, query_text, top_k):
+        self.last_call = {
+            "vector": vector,
+            "query": query_text,
+            "top_k": top_k,
+        }
+        return [
+            {
+                "doc_id": "d",
+                "doc_title": "T",
+                "section": "s",
+                "content": "c",
+                "similarity": 0.9,
+                "score": 0.0325,
+                "routes": ["dense", "bm25_body"],
+            }
+        ]
 
 
 # ---- 服务层 ----
@@ -65,15 +85,18 @@ async def test_search_uses_settings_and_explicit_top_k():
     service = KnowledgeService(
         embedder=embedder,
         store=store,
-        settings=Settings(kb_top_k=7, kb_min_similarity=0.35),
+        settings=Settings(kb_top_k=7),
     )
 
     await service.search("预约规则")
-    assert store.last_query == (7, 0.35)
+    assert store.last_call["top_k"] == 7
+    # 原文必须一起传下去：BM25 两路要拿它分词，只给向量召回不了
+    assert store.last_call["query"] == "预约规则"
+    assert store.last_call["vector"][0] == 1.0
     assert embedder.last_texts == ["预约规则"]
 
     await service.search("预约规则", top_k=2)
-    assert store.last_query == (2, 0.35)
+    assert store.last_call["top_k"] == 2
 
 
 def test_default_store_is_process_singleton():
@@ -148,6 +171,8 @@ HIT = KnowledgeHitOut(
     section="四间实验室 > 人工智能实验室",
     content="需提前一天预约",
     similarity=0.71,
+    score=0.0325,
+    routes=["dense", "bm25_body"],
 )
 
 
@@ -201,6 +226,9 @@ async def test_route_search_returns_result_envelope(api, client):
     assert body["data"][0]["docTitle"] == "实验室使用手册"
     assert body["data"][0]["section"] == "四间实验室 > 人工智能实验室"
     assert body["data"][0]["similarity"] == 0.71
+    # 融合分与召回来源也要透出，排障时才知道这块是被哪几路捞回来的
+    assert body["data"][0]["score"] == 0.0325
+    assert body["data"][0]["routes"] == ["dense", "bm25_body"]
     assert service.calls == [("预约规则", 3)]
 
 
@@ -293,20 +321,16 @@ async def test_route_uses_default_top_k_when_omitted(api, client):
 
 async def test_search_treats_zero_top_k_as_explicit():
     store = FakeStore()
-    service = KnowledgeService(
-        embedder=FakeEmbedder(), store=store, settings=Settings(kb_top_k=7, kb_min_similarity=0.2)
-    )
+    service = KnowledgeService(embedder=FakeEmbedder(), store=store, settings=Settings(kb_top_k=7))
 
     await service.search("预约规则", top_k=0)
 
-    assert store.last_query == (0, 0.2)
+    assert store.last_call["top_k"] == 0
 
 
-async def test_route_redis_error_maps_to_503(api, client):
-    from redis.exceptions import ConnectionError as RedisConnectionError
-
+async def test_route_store_error_maps_to_503(api, client):
     api.dependency_overrides[get_knowledge_service] = lambda: StubSearchService(
-        error=RedisConnectionError("boom")
+        error=KbStoreError("三路召回全部失败：dense: down")
     )
 
     resp = await client.post("/api/knowledge/search", json={"query": "预约规则"})
