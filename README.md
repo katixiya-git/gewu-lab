@@ -2,7 +2,7 @@
 
 实验室智能预约平台：学生用一句中文描述需求，AI 帮你查实验室、查空闲时段、查设备，把可预约的方案整理成一张**可点击确认的预约单**；管理员在后台管实验室、设备、预约审核与用户。
 
-后端 FastAPI + MySQL + Redis Stack，对话编排用 LangGraph 走 SSE 流式返回，知识库用 Redis 向量检索做 RAG 问答。
+后端 FastAPI + MySQL + Redis + Milvus，对话编排用 LangGraph 走 SSE 流式返回，知识库用 Milvus 的 dense + BM25 三路召回做 RAG 问答。
 
 ![对话页](docs/screenshots/chat.png)
 
@@ -21,7 +21,7 @@ AI 走完后端真实校验（开放日、时长、人数上限、设备归属�
 | 学生 | 对话式预约（SSE 流式）、实验室浏览与详情、我的预约（取消 / 申请取消）、个人资料 |
 | 管理员 | 预约审核（通过 / 驳回 / 冲突协调）、实验室管理、设备管理、用户管理、文件上传 |
 | AI | 8 个工具：实验室查询、设备查询、空闲时段计算、我的预约、预约可行性校验、预约单生成、知识库检索 |
-| 知识库 | Markdown 语料切块 → embedding → Redis Stack HNSW 向量检索，回答预约规则、安全须知这类问题 |
+| 知识库 | Markdown 语料切块 → embedding → Milvus（dense 语义 + 正文 BM25 + 标题 BM25 三路召回，RRF 融合），回答预约规则、安全须知这类问题 |
 
 ## 技术栈
 
@@ -29,11 +29,11 @@ AI 走完后端真实校验（开放日、时长、人数上限、设备归属�
 |---|---|
 | 后端 | Python 3.12、FastAPI 0.115、SQLAlchemy 2（async + aiomysql）、Pydantic v2 |
 | 数据库 | MySQL 8 |
-| 缓存 / 向量库 | Redis Stack（LangGraph checkpoint + HNSW 向量索引） |
+| 缓存 / 向量库 | Redis（LangGraph checkpoint）/ Milvus 3.0（dense 向量 + BM25 倒排，混合检索） |
 | AI | LangGraph 1.2 + langchain-openai，模型走百炼 `qwen-plus`（OpenAI 兼容接口），embedding 用 `text-embedding-v3`（1024 维） |
 | 前端 | Vue 3 + Element Plus + Vue Router + Vite + axios |
 | 鉴权 | JWT（bcrypt 存密码），前端路由按角色分流 |
-| 测试 | pytest（62 passed / 3 skipped）、`node scripts/check-sse.mjs`（SSE 解析器用例） |
+| 测试 | pytest（92 passed / 7 skipped；设 `GEWU_TEST_MILVUS_URI` 后 99 passed）、`node scripts/check-sse.mjs`（SSE 解析器用例） |
 
 ## 架构
 
@@ -57,7 +57,7 @@ FastAPI 路由层  app/api/routes
                   └─ 没有 → END
           │                         │
           ▼                         ▼
-   MySQL(业务数据)          Redis Stack(checkpoint 存档 + 向量索引)
+   MySQL(业务数据)          Redis(checkpoint 存档) + Milvus(dense + BM25 三路召回)
 ```
 
 对话一轮的事件流（一条 SSE 长连接）：
@@ -88,7 +88,8 @@ AI 链路的代码集中在 `backend/app/ai/`（`graph.py` 图、`agent_tools.py
 
 ## 快速开始
 
-前置：Python 3.12、Node.js 22.18+ 或 24.12+、MySQL 8、Redis Stack（带 `search` 模块，Docker 起一个即可：`docker run -d -p 6379:6379 redis/redis-stack-server:latest`）。
+前置：Python 3.12、Node.js 22.18+ 或 24.12+、MySQL 8、Redis（普通版即可，存 AI 会话状态）、
+Milvus 3.0（知识库向量库；已有实例则只改 `MILVUS_URI`，没有可用 `milvus-standalone` 的 docker-compose 起一个）。
 
 ### 后端
 
@@ -97,7 +98,7 @@ cd backend
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-Copy-Item .env.example .env      # 改数据库、Redis、AI_API_KEY
+Copy-Item .env.example .env      # 改数据库、Redis、MILVUS_URI、AI_API_KEY
 
 .venv\Scripts\python.exe -m scripts.init_db       # 建表（幂等）
 .venv\Scripts\python.exe -m scripts.seed_users    # 种子账号
@@ -128,12 +129,15 @@ npm run dev        # 默认 5173，/api 与 /media 已代理到 8000
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m scripts.build_kb --dry-run   # 只看切块，不联网
-.\.venv\Scripts\python.exe -m scripts.build_kb             # 建索引（需要 AI_API_KEY）
-.\.venv\Scripts\python.exe -m scripts.kb_smoke             # 冒烟
+.\.venv\Scripts\python.exe -m scripts.milvus_probe             # 先确认 Milvus 连得上、集合在不在
+.\.venv\Scripts\python.exe -m scripts.build_kb --dry-run       # 只看切块，不联网
+.\.venv\Scripts\python.exe -m scripts.build_kb                 # 建集合（需要 AI_API_KEY）
+.\.venv\Scripts\python.exe -m scripts.kb_smoke                 # 冒烟：三路命中 + 延迟
+.\.venv\Scripts\python.exe -m scripts.kb_eval                  # 单路 vs 融合的命中率对比
 ```
 
-没有 `AI_API_KEY` 时，`/api/ai/*` 与 `/api/knowledge/*` 会直接返回 503，其余功能不受影响。
+没有 `AI_API_KEY` 时，`/api/ai/*` 与 `/api/knowledge/*` 会直接返回 503，其余功能不受影响；
+Milvus 连不上时只有知识库相关接口返回 503，业务接口照常。
 
 完整的配置项说明见 [backend/README.md](backend/README.md)。
 
@@ -141,13 +145,14 @@ cd backend
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m pytest                          # 62 passed / 3 skipped
+.\.venv\Scripts\python.exe -m pytest                          # 92 passed / 7 skipped
 cd ..\frontend
 node scripts/check-sse.mjs                                    # SSE 解析器 7 组用例
 npm run build                                                 # 构建校验
 ```
 
-跳过的 3 个用例需要真实 Redis Stack：设置 `GEWU_TEST_REDIS_URL` 后即可运行。
+跳过的 7 个用例会动真实 Milvus（建临时集合、写入、删除）：设置 `GEWU_TEST_MILVUS_URI=http://<host>:19530` 后即可运行，
+跑完为 99 passed。
 
 ## 截图
 
@@ -165,7 +170,8 @@ npm run build                                                 # 构建校验
 
 - 登录没有限流与验证码；JWT 只做了签名校验，没做主动失效名单。
 - 取消预约需在开始前 12 小时，规则写在服务层；不同学校口径不同，需要按需改。
-- 知识库是纯向量检索（中文全文分词不可用），表格类语料切块偏粗。
+- 知识库是三路召回（语义 + 正文 BM25 + 标题 BM25）后 RRF 融合，不做 rerank 精排；表格类语料切块仍偏粗。
+- RRF 融合分是「名次分」，不能跨查询比较，因此 `KB_MIN_SIMILARITY` 只作用于语义路（余弦），融合结果是相对排序。
 - 对话上下文按 `thread_id` 存 Redis，不会自动过期（`AI_THREAD_TTL_SECONDS` 目前未生效），清理需手工删 `gewu:ai:*`。
 - `recursion_limit=12`：一轮对话最多约 5 轮「查数据 → 再思考」，超了会中断并提示重试。
 

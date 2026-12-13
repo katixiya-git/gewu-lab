@@ -12,7 +12,10 @@ python-multipart==0.0.20
 # MySQL 8 默认 caching_sha2_password 认证需要；连库报 "cryptography is required" 时再加：
 # cryptography
 
-# 知识库：Redis Stack 向量检索 + 百炼 embedding
+# 知识库：Milvus 向量检索（dense + BM25 三路召回）+ 百炼 embedding
+# pymilvus 3.0 与 Milvus 3.0 服务端配套；它自带几个不小的传递依赖
+# （pandas / grpcio / protobuf），首次安装约 60~80MB，属正常
+pymilvus==3.0.4
 redis==6.4.0
 # 注意：langchain-openai 1.8.0 要求 openai>=2.45.0，此处不能降到 1.x，
 # 否则 pip 解析时会报「这些包版本冲突」直接装不上。

@@ -1,9 +1,10 @@
 # 格物后端（FastAPI）
 
-格物 · 实验室智能预约平台的后端服务，负责预约业务、LangGraph 对话编排与 Redis 向量检索。
+格物 · 实验室智能预约平台的后端服务，负责预约业务、LangGraph 对话编排与 Milvus 混合检索。
 
-当前状态：账号、实验室、设备、预约、文件上传、知识库检索与 AI 对话（LangGraph + SSE）均已实现，
-`pytest` 62 passed / 3 skipped（跳过的 3 个需要 `GEWU_TEST_REDIS_URL` 指向真实 Redis Stack）。
+当前状态：账号、实验室、设备、预约、文件上传、知识库检索（Milvus 三路召回）与 AI 对话（LangGraph + SSE）均已实现，
+`pytest` 92 passed / 7 skipped（跳过的是需要 `GEWU_TEST_MILVUS_URI` 的真实 Milvus 集成用例，
+设置该环境变量后为 99 passed）。
 
 ## 目录
 
@@ -40,7 +41,7 @@ python -m pip install -r requirements.txt
 
 `requirements.txt` 分三块锁定：Web 基础（fastapi 0.115.13、uvicorn 0.34.0、SQLAlchemy 2.0.41、
 PyMySQL 1.1.1、aiomysql 0.3.2、pydantic-settings 2.7.1、bcrypt 4.2.1、PyJWT 2.10.1）、
-知识库（redis 6.4.0、openai 1.109.1）、AI 编排（langchain 1.5.0、langgraph 1.2.21、
+知识库（pymilvus 3.0.4、redis 6.4.0、openai 1.109.1）、AI 编排（langchain 1.5.0、langgraph 1.2.21、
 langgraph-checkpoint-redis 0.6.0 等）。
 
 如果连 MySQL 8 时报 `cryptography is required`，再补：`python -m pip install cryptography`。
@@ -57,7 +58,7 @@ Copy-Item .env.example .env
 
 ### AI 与 Redis 配置
 
-AI 对话用百炼 qwen（OpenAI 兼容接口），会话状态（LangGraph checkpoint）存 Redis Stack：
+AI 对话用百炼 qwen（OpenAI 兼容接口），会话状态（LangGraph checkpoint）存 Redis：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -68,7 +69,7 @@ AI 对话用百炼 qwen（OpenAI 兼容接口），会话状态（LangGraph chec
 | `AI_TEMPERATURE` | `0.2` | 工具调用场景建议低温 |
 | `AI_TIMEOUT_SECONDS` | `60` | 单次模型请求超时 |
 | `AI_MAX_HISTORY_MESSAGES` | `20` | 预留项：历史由 checkpoint 保管，当前代码未读取此值 |
-| `REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis Stack 地址；必须是带 `search` 模块的 Redis Stack，索引只能建在 0 号库 |
+| `REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis 地址；现在只用来存 AI 会话状态，普通 Redis 即可 |
 | `REDIS_PASSWORD` | 空 | 未设密码留空；设了密码会先 AUTH |
 | `AI_THREAD_TTL_SECONDS` | `86400` | 预留项：未传给 checkpointer，会话存档不会自动过期，清理需手工删 `gewu:ai:*` |
 | `AI_CHECKPOINT_PREFIX` | `gewu:ai` | checkpoint key 前缀 |
@@ -103,25 +104,69 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 接口文档在 `http://127.0.0.1:8000/docs`，健康检查 `GET /hello`（不连库、不需要登录）。
 
-## 知识库检索
+## 知识库检索（Milvus + 混合检索）
 
-`docs/knowledge/` 下的 Markdown 语料会被切成 500 字左右的块，用百炼 `text-embedding-v3`
-生成 1024 维向量，写入 Redis Stack 的 HNSW 索引（只做向量检索，中文全文分词不可用）。
+`docs/knowledge/` 下的 Markdown 语料被切成 500 字左右的块，用百炼 `text-embedding-v3`
+生成 1024 维向量，连同原文一起写进 Milvus 集合 `gewu_kb`。检索走**三路召回 + RRF 融合**：
+
+| 路 | 字段 | 索引 / 度量 | 负责什么 |
+|---|---|---|---|
+| 语义 | `dense`（FLOAT_VECTOR, 1024） | HNSW + COSINE | 「意思相近」，口语化提问、同义改写 |
+| 正文关键词 | `sparse_content`（SPARSE_FLOAT_VECTOR） | SPARSE_INVERTED_INDEX + BM25 | 条款编号、型号、专有名词这类必须字面对上的内容 |
+| 标题/章节 | `sparse_title`（SPARSE_FLOAT_VECTOR） | SPARSE_INVERTED_INDEX + BM25 | 问题直接命中章节名（如「取消与违约」） |
+
+两个稀疏向量**不由代码手写**：`content` 与 `title_text` 字段开了分词器
+（`analyzer_params={"type": "chinese"}`），并各挂一个 BM25 `Function`，Milvus 3
+在写入时自动生成稀疏向量、在检索时用同一套分词算 BM25 分——查询侧直接传原始文本即可。
+
+三路各取 `KB_RECALL_K`（默认 20）条候选，再由 `app/knowledge/fusion.py` 做 RRF：
+
+```
+score(d) = Σ_route 1 / (KB_RRF_K + rank_route(d))        # KB_RRF_K 默认 60
+similarity = min(1, score / (启用路数 / (KB_RRF_K + 1)))  # 归一化到 (0, 1]
+```
+
+融合放在应用层而不是用 Milvus 的 `hybrid_search`，是为了拿到「每一路的原始分」和
+「这块被哪几路召回」（响应里的 `score` / `routes`），排障和演示都用得上，融合逻辑
+也能在没有 Milvus 的环境里单测。单路挂掉只降级跳过该路，三路全挂才报 503。
 
 ```bash
 cd backend
-.\.venv\Scripts\python.exe -m scripts.build_kb --dry-run   # 只看切块结果，不联网
-.\.venv\Scripts\python.exe -m scripts.build_kb             # 全量重建索引
-.\.venv\Scripts\python.exe -m scripts.kb_smoke             # 5 个固定问题 + 延迟
+.\.venv\Scripts\python.exe -m scripts.milvus_probe             # 先确认连得上、集合在不在
+.\.venv\Scripts\python.exe -m scripts.build_kb --dry-run       # 只看切块结果，不联网
+.\.venv\Scripts\python.exe -m scripts.build_kb                 # 全量重建集合
+.\.venv\Scripts\python.exe -m scripts.build_kb --keep          # 增量覆盖写（语料只增不改时）
+.\.venv\Scripts\python.exe -m scripts.kb_smoke                 # 5 个固定问题 + 三路命中 + 延迟
+.\.venv\Scripts\python.exe -m scripts.kb_eval                  # 单路 vs 融合的 top1/top3/MRR 对比
 ```
 
-需要配置 `REDIS_URL`（指向 Redis Stack 的 0 号库，索引不能建在其它库）、`REDIS_PASSWORD`
-（无密码留空）与 `AI_API_KEY`（百炼 Key）。接口：
+配置（`.env`，前两项指向你的 Milvus）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MILVUS_URI` | `http://127.0.0.1:19530` | Milvus 地址；自建 standalone 形如 `http://192.168.150.102:19530` |
+| `MILVUS_TOKEN` | 空 | 无鉴权留空；Zilliz Cloud/启用了鉴权的实例填 `user:password` 或 API Key |
+| `KB_COLLECTION` | `gewu_kb` | 集合名；改维度或改 analyzer 后要换名或先删集合 |
+| `KB_RECALL_K` | `20` | 每路召回多少条候选进融合 |
+| `KB_RRF_K` | `60` | RRF 平滑常数，论文与 Elasticsearch 的默认值 |
+| `KB_BM25_K1` / `KB_BM25_B` | `1.2` / `0.75` | BM25 词频饱和与长度惩罚，改了要重建索引 |
+| `KB_ANALYZER` | `chinese` | Milvus 内置分词器类型，中文必须用 `chinese` |
+| `KB_TOP_K` | `5` | 融合后默认返回条数（请求里的 `topK` 优先） |
+| `KB_MIN_SIMILARITY` | `0.20` | 只过滤语义路；BM25 分不可跨查询比较，不能套同一阈值 |
+
+接口：
 
 - `POST /api/knowledge/search`，body `{"query": "...", "topK": 3}`，返回
-  `{docId, docTitle, section, content, similarity}` 列表（需登录）。
-- `AI_ENABLED=false` 或未配置 Key → 503；索引为空 → 503（先跑 `scripts.build_kb`）；
-  向量化失败 → 502；Redis 不可达 → 503。
+  `{docId, docTitle, section, content, similarity, score, routes}` 列表（需登录）。
+- 未建库/集合为空 → 503（先跑 `scripts.build_kb`）；向量化失败 → 502；
+  Milvus 不可达或三路全挂 → 503。
+
+测试：存储层、融合逻辑、服务与路由都有假实现单测（不需要 Milvus）；真机集成用例
+需要设 `GEWU_TEST_MILVUS_URI`（会建/删 `gewu_test` 集合，别指向生产集合名）。
+
+已知限制：语料只有 8 篇、`kb_eval` 只能验证「没退步」；RRF 的 `score` 不可跨查询比较，
+所以 `similarity` 是归一化后的相对分，不等于余弦相似度；没有接精排模型（rerank 需要
+Milvus 侧出网调外部 API，当前部署不满足）。
 
 ## 约定
 
