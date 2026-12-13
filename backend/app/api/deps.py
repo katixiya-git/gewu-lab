@@ -130,7 +130,7 @@ def get_ai_service() -> AiService:
 def get_knowledge_service() -> KnowledgeService:
     """进程内单例知识库检索服务。
 
-    服务本身无请求级状态，内部复用的 ``RedisKbStore`` 也是进程单例
+    服务本身无请求级状态，内部复用的 ``MilvusKbStore`` 也是进程单例
     （见 ``app.services.knowledge_service.get_kb_store``），避免每个请求
     都新建 Redis 客户端与连接池。
 

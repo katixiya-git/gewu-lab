@@ -20,13 +20,17 @@ from app.core.exceptions import register_exception_handlers
 from app.core.result import Result
 from app.core.storage import ensure_upload_dirs, public_root
 from app.db import close_db, init_db
+from app.services.knowledge_service import close_kb_store
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期：启动前连库自检，退出时释放连接池与 Agent 的 Redis 连接。"""
+    """应用生命周期：启动前连库自检，退出时释放连接池与外部客户端。"""
     await init_db()  # 启动自检：数据库可连接
     yield
+    # Milvus 客户端是懒加载的（第一次检索才建），没建过就什么都不做；
+    # 这样 Milvus 挂了也不影响登录/预约等业务接口
+    close_kb_store()
     await close_agent()  # 释放 AsyncRedisSaver 的连接
     await close_db()
 
