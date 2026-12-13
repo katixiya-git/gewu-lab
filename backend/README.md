@@ -4,8 +4,8 @@
 
 当前状态：账号、实验室、设备、预约、文件上传、知识库检索（Milvus 三路召回）与 AI 对话
 （LangGraph 路由工作流 + SSE）均已实现，
-`pytest` 125 passed / 7 skipped（跳过的是需要 `GEWU_TEST_MILVUS_URI` 的真实 Milvus 集成用例，
-设置该环境变量后为 132 passed）。
+`pytest` 127 passed / 7 skipped（跳过的是需要 `GEWU_TEST_MILVUS_URI` 的真实 Milvus 集成用例，
+设置该环境变量后为 134 passed）。
 
 ## 目录
 

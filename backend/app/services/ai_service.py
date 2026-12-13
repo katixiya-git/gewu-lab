@@ -24,6 +24,7 @@ from openai import APIError, APITimeoutError
 from redis.exceptions import RedisError
 
 from app.ai.client import AiNotConfiguredError
+from app.ai.state import ROUTER_NODE
 from app.config import Settings, get_settings
 from app.schemas.ai import BookingCard, ChatReply, ChatUsage, RouteInfo
 
@@ -125,9 +126,18 @@ def _route_info(route: Any) -> RouteInfo | None:
     )
 
 
-def _message_events(update: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """把一条节点更新里的消息翻译成 tool_call / tool / booking_card 事件。"""
+def _message_events(update: dict[str, Any], seen: set[str]) -> Iterator[dict[str, Any]]:
+    """把一条节点更新里的消息翻译成 tool_call / tool / booking_card 事件。
+
+    ``seen`` 记录已经播报过的消息 id：分支子图跑完时，父图会把同一批消息
+    再回传一遍，不去重的话前端会收到两份「查询空闲时段」进度。
+    """
     for item in update.get("messages") or []:
+        message_id = getattr(item, "id", None)
+        if message_id:
+            if message_id in seen:
+                continue
+            seen.add(message_id)
         if isinstance(item, AIMessage) and item.tool_calls:
             # 模型决定调工具了：先把名字播出去，前端显示「查询空闲时段」之类的进度。
             names = [call.get("name") for call in item.tool_calls]
@@ -145,7 +155,7 @@ def _message_events(update: dict[str, Any]) -> Iterator[dict[str, Any]]:
                 yield {"type": "booking_card", "card": card}
 
 
-def _update_events(node: str, update: Any) -> Iterator[dict[str, Any]]:
+def _update_events(node: str, update: Any, seen: set[str]) -> Iterator[dict[str, Any]]:
     """把一次 ``updates`` 载荷翻译成事件，兼容分支子图的嵌套形态。
 
     单图时代载荷形如 ``{"agent": {...}}``；现在分支是子图，
@@ -168,11 +178,11 @@ def _update_events(node: str, update: Any) -> Iterator[dict[str, Any]]:
             }
 
     if "messages" in update:
-        yield from _message_events(update)
+        yield from _message_events(update, seen)
         return
 
     for inner_node, inner_update in update.items():
-        yield from _update_events(inner_node, inner_update)
+        yield from _update_events(inner_node, inner_update, seen)
 
 
 class AiService:
@@ -358,6 +368,12 @@ class AiService:
         # 「这条已经进入服务端会话」，将来接多端时也能按流顺序对齐。
         yield {"type": "user_message", "content": message}
 
+        # 路由事件只发一次：分支子图跑完时会把继承来的 route 一并回传，
+        # 不去重的话前端会收到两条一模一样的 route。
+        route_sent = False
+        # 已经播报过的消息 id：父图会把子图的消息再回传一遍，得挡住重复的进度事件。
+        seen: set[str] = set()
+
         try:
             # stream_mode 决定「按什么粒度吐」：
             # - "messages"：模型每生成一小段就吐一次（token 流），实现逐字打字效果；
@@ -369,19 +385,25 @@ class AiService:
                 stream_mode=["messages", "updates"],
             ):
                 if mode == "messages":
-                    # payload 是 (消息块, 元信息) 二元组；元信息里带节点名，
-                    # 这里不关心，只把模型吐的文字转成 token 事件。
-                    chunk, _meta = payload
+                    # payload 是 (消息块, 元信息) 二元组。元信息里的节点名
+                    # 用来挡掉路由那一步：它吐的是判定用的 JSON，不是正文。
+                    chunk, meta = payload
                     if isinstance(chunk, AIMessageChunk):
+                        if (meta or {}).get("langgraph_node") == ROUTER_NODE:
+                            continue
                         text = _text_of(chunk)
                         if text:
                             yield {"type": "token", "content": text}
                 elif mode == "updates":
                     # payload 形如 {"router": {"route": ...}} 或
-                    # {"booking": {"agent": {"messages": [...]}}}（分支是子图，多包一层）。
+                    # {"booking": {"messages": [...]}}（分支是子图，多包一层）。
                     # _update_events 负责把这两种形态统一翻译成事件。
                     for node, update in (payload or {}).items():
-                        for event in _update_events(node, update):
+                        for event in _update_events(node, update, seen):
+                            if event["type"] == "route":
+                                if route_sent:
+                                    continue
+                                route_sent = True
                             yield event
         except (APITimeoutError, APIError):
             # 模型侧异常（超时、限流、鉴权失败）：给出可读提示，本轮就此结束。

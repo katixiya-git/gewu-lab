@@ -230,6 +230,41 @@ async def test_nested_branch_updates_still_emit_tool_events(monkeypatch):
     assert card["labName"] == "人工智能实验室"
 
 
+async def test_router_tokens_are_not_shown_to_the_user(monkeypatch):
+    """路由那一步的结构化输出是 JSON，混进 token 流会变成乱码正文。"""
+    decision_chunk = AIMessageChunk(content='{"intent": "booking", "confidence": 0.9}')
+    _install_agent(
+        monkeypatch,
+        ScriptedAgent(
+            [
+                ("messages", (decision_chunk, {"langgraph_node": "router"})),
+                _route(),
+                _token("好的，我来查"),
+            ]
+        ),
+    )
+
+    events = await _collect(user_id=7, user_name="张三")
+    tokens = "".join(event["content"] for event in events if event["type"] == "token")
+
+    assert "intent" not in tokens
+    assert tokens == "好的，我来查"
+
+
+async def test_repeated_message_updates_do_not_duplicate_progress(monkeypatch):
+    """子图跑完时父图会把同一批消息再回传一遍，进度事件不能跟着翻倍。"""
+    tool = ToolMessage(content='{"ok": true}', name="list_labs", tool_call_id="c1", id="m1")
+    duplicated = ("updates", {"booking": {"messages": [tool]}})
+    _install_agent(
+        monkeypatch,
+        ScriptedAgent([_route(), ("updates", {"booking": {"messages": [tool]}}), duplicated]),
+    )
+
+    events = await _collect(user_id=7, user_name="张三")
+
+    assert [event["type"] for event in events].count("tool") == 1
+
+
 async def test_route_emits_text_event_stream():
     application = FastAPI()
     application.include_router(ai_router)

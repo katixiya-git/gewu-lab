@@ -33,7 +33,7 @@ AI 走完后端真实校验（开放日、时长、人数上限、设备归属�
 | AI | LangGraph 1.2 + langchain-openai，模型走百炼 `qwen-plus`（OpenAI 兼容接口），对话走「意图路由 + 分支子图」的工作流，embedding 用 `text-embedding-v3`（1024 维） |
 | 前端 | Vue 3 + Element Plus + Vue Router + Vite + axios |
 | 鉴权 | JWT（bcrypt 存密码），前端路由按角色分流 |
-| 测试 | pytest（125 passed / 7 skipped；设 `GEWU_TEST_MILVUS_URI` 后 132 passed）、`node scripts/check-sse.mjs`（SSE 解析器用例） |
+| 测试 | pytest（127 passed / 7 skipped；设 `GEWU_TEST_MILVUS_URI` 后 134 passed）、`node scripts/check-sse.mjs`（SSE 解析器用例） |
 
 ## 架构
 
@@ -148,14 +148,14 @@ Milvus 连不上时只有知识库相关接口返回 503，业务接口照常。
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m pytest                          # 125 passed / 7 skipped
+.\.venv\Scripts\python.exe -m pytest                          # 127 passed / 7 skipped
 cd ..\frontend
 node scripts/check-sse.mjs                                    # SSE 解析器 7 组用例
 npm run build                                                 # 构建校验
 ```
 
 跳过的 7 个用例会动真实 Milvus（建临时集合、写入、删除）：设置 `GEWU_TEST_MILVUS_URI=http://<host>:19530` 后即可运行，
-跑完为 132 passed。
+跑完为 134 passed。
 
 ## 截图
 

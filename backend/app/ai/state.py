@@ -42,6 +42,10 @@ INTENT_LABELS: dict[str, str] = {
 # 猜错分支的代价（答非所问、答了但没有卡片）比多问一句大得多。
 MIN_ROUTE_CONFIDENCE = 0.55
 
+# 路由节点名。流式输出里要按它过滤：路由那一步是结构化输出，
+# 模型吐的是 JSON（`{"intent": "booking", ...}`），不能当正文推给用户。
+ROUTER_NODE = "router"
+
 
 class RouteState(TypedDict):
     """路由判定结果，由 ``router`` 节点写入状态。
