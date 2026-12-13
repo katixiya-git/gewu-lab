@@ -2,7 +2,7 @@
 
 实验室智能预约平台：学生用一句中文描述需求，AI 帮你查实验室、查空闲时段、查设备，把可预约的方案整理成一张**可点击确认的预约单**；管理员在后台管实验室、设备、预约审核与用户。
 
-后端 FastAPI + MySQL + Redis + Milvus，对话编排用 LangGraph 走 SSE 流式返回，知识库用 Milvus 的 dense + BM25 三路召回做 RAG 问答。
+后端 FastAPI + MySQL + Redis + Milvus，对话编排用 LangGraph 的「意图路由 + 分支子图」工作流走 SSE 流式返回，知识库用 Milvus 的 dense + BM25 三路召回做 RAG 问答。
 
 ![对话页](docs/screenshots/chat.png)
 
@@ -30,10 +30,10 @@ AI 走完后端真实校验（开放日、时长、人数上限、设备归属�
 | 后端 | Python 3.12、FastAPI 0.115、SQLAlchemy 2（async + aiomysql）、Pydantic v2 |
 | 数据库 | MySQL 8 |
 | 缓存 / 向量库 | Redis（LangGraph checkpoint）/ Milvus 3.0（dense 向量 + BM25 倒排，混合检索） |
-| AI | LangGraph 1.2 + langchain-openai，模型走百炼 `qwen-plus`（OpenAI 兼容接口），embedding 用 `text-embedding-v3`（1024 维） |
+| AI | LangGraph 1.2 + langchain-openai，模型走百炼 `qwen-plus`（OpenAI 兼容接口），对话走「意图路由 + 分支子图」的工作流，embedding 用 `text-embedding-v3`（1024 维） |
 | 前端 | Vue 3 + Element Plus + Vue Router + Vite + axios |
 | 鉴权 | JWT（bcrypt 存密码），前端路由按角色分流 |
-| 测试 | pytest（92 passed / 7 skipped；设 `GEWU_TEST_MILVUS_URI` 后 99 passed）、`node scripts/check-sse.mjs`（SSE 解析器用例） |
+| 测试 | pytest（125 passed / 7 skipped；设 `GEWU_TEST_MILVUS_URI` 后 132 passed）、`node scripts/check-sse.mjs`（SSE 解析器用例） |
 
 ## 架构
 
@@ -51,20 +51,23 @@ FastAPI 路由层  app/api/routes
           │
           ▼
      LangGraph 图  app/ai/graph.py
-        START → agent ──有 tool_calls?──▶ tools ──┐
-                  │  ▲                            │
-                  │  └────────────────────────────┘
-                  └─ 没有 → END
-          │                         │
-          ▼                         ▼
+        用户消息 ──▶ router（判意图）
+                      ├─ booking   ─▶ 预约子图（8 个工具）      ─▶ END
+                      ├─ query     ─▶ 查询子图（5 个工具）      ─▶ END
+                      ├─ knowledge ─▶ 规则问答子图（检索工具）  ─▶ END
+                      └─ general   ─▶ 接待单节点（无工具）      ─▶ END
+           │                         │
+           ▼                         ▼
    MySQL(业务数据)          Redis(checkpoint 存档) + Milvus(dense + BM25 三路召回)
 ```
 
 对话一轮的事件流（一条 SSE 长连接）：
 
 ```
-user_message → token… → tool_call → tool → … → booking_card → token… → done
+user_message → route → token… → tool_call → tool → … → booking_card → token… → done
 ```
+
+`route` 事件在第一个字之前到达，带 `intent` / `label` / `confidence`，前端可以据此显示「正在办理预约」这类标签（当前忽略也能正常工作）。
 
 AI 只「出卡片」，不直接写库：真正的创建走用户点击后的 `POST /api/bookings`，复用服务层同一套校验。这样 AI 不越权，规则也只有一份。
 
@@ -84,7 +87,7 @@ AI 只「出卡片」，不直接写库：真正的创建走用户点击后的 `
 └── LICENSE
 ```
 
-AI 链路的代码集中在 `backend/app/ai/`（`graph.py` 图、`agent_tools.py` 工具外壳、`tools.py` 业务实现、`prompts.py` 提示词、`runtime.py` 存档）与 `backend/app/services/ai_service.py`，**每个文件顶部都有面向初学者的导读**，可以按 `backend/app/ai/__init__.py` 里给出的阅读顺序看。
+AI 链路的代码集中在 `backend/app/ai/`（`state.py` 状态与意图、`router.py` 意图判定、`branches.py` 四条分支子图、`graph.py` 组图、`agent_tools.py` 工具外壳、`tools.py` 业务实现、`prompts.py` 提示词、`runtime.py` 存档）与 `backend/app/services/ai_service.py`，**每个文件顶部都有面向初学者的导读**，可以按 `backend/app/ai/__init__.py` 里给出的阅读顺序看。路由工作流的细节（四个意图、白名单、`route` 事件、代价与边界）见 `backend/README.md` 的「对话编排」一节。
 
 ## 快速开始
 
@@ -145,14 +148,14 @@ Milvus 连不上时只有知识库相关接口返回 503，业务接口照常。
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m pytest                          # 92 passed / 7 skipped
+.\.venv\Scripts\python.exe -m pytest                          # 125 passed / 7 skipped
 cd ..\frontend
 node scripts/check-sse.mjs                                    # SSE 解析器 7 组用例
 npm run build                                                 # 构建校验
 ```
 
 跳过的 7 个用例会动真实 Milvus（建临时集合、写入、删除）：设置 `GEWU_TEST_MILVUS_URI=http://<host>:19530` 后即可运行，
-跑完为 99 passed。
+跑完为 132 passed。
 
 ## 截图
 

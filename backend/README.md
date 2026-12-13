@@ -2,9 +2,10 @@
 
 格物 · 实验室智能预约平台的后端服务，负责预约业务、LangGraph 对话编排与 Milvus 混合检索。
 
-当前状态：账号、实验室、设备、预约、文件上传、知识库检索（Milvus 三路召回）与 AI 对话（LangGraph + SSE）均已实现，
-`pytest` 92 passed / 7 skipped（跳过的是需要 `GEWU_TEST_MILVUS_URI` 的真实 Milvus 集成用例，
-设置该环境变量后为 99 passed）。
+当前状态：账号、实验室、设备、预约、文件上传、知识库检索（Milvus 三路召回）与 AI 对话
+（LangGraph 路由工作流 + SSE）均已实现，
+`pytest` 125 passed / 7 skipped（跳过的是需要 `GEWU_TEST_MILVUS_URI` 的真实 Milvus 集成用例，
+设置该环境变量后为 132 passed）。
 
 ## 目录
 
@@ -103,6 +104,59 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 接口文档在 `http://127.0.0.1:8000/docs`，健康检查 `GET /hello`（不连库、不需要登录）。
+
+## 对话编排（LangGraph 路由工作流）
+
+一轮对话先判意图，再交给对应的分支子图去处理：
+
+```
+用户消息 ──▶ router（结构化判定）──┬─ booking  ─▶ 预约子图 ──▶ END
+                              ├─ query    ─▶ 查询子图 ──▶ END
+                              ├─ knowledge ─▶ 规则问答子图 ─▶ END
+                              └─ general  ─▶ 接待单节点 ──▶ END
+```
+
+| 意图 | 标签 | 工具白名单 | 典型问法 |
+|---|---|---|---|
+| `booking` | 办理预约 | 全部 8 个工具（含 `propose_booking`、`search_knowledge`） | 「帮我约明天两点到四点」 |
+| `query` | 查询数据 | `list_labs` `get_lab` `list_devices` `find_free_slots` `list_my_bookings` | 「有哪些实验室」「周三下午有空吗」 |
+| `knowledge` | 规则问答 | 只有 `search_knowledge` | 「预约要提前多久」「临时取消会违约吗」 |
+| `general` | 通用对话 | 无工具 | 「你好」「你能做什么」 |
+
+要点：
+
+- **判定**：用同一个模型 `with_structured_output(RouteDecision)` 输出
+  `{intent, confidence, reason}`，输入是最近 6 条历史 + 本轮这句话；
+  `reason` 只进日志，不进事件。置信度低于 `0.55` 直接退回 `general` 追问——
+  宁可多问一句，也不要在错的工具集里硬答。
+- **兜底**：模型超时、返回非法结构、甚至整段路由都挂掉，都只降级到 `general`，
+  不会连带整轮对话失败（`tests/test_ai_router.py` 守这条）。
+- **分支是子图**：每条分支自己的「提示词 + 工具白名单 + 小 ReAct 循环」，
+  子图编译时**不挂 checkpointer**——checkpointer 只有父图挂一个，
+  否则同一轮会被写两遍；分支产出的消息靠 `add_messages` 并回父状态。
+- **白名单是真的白名单**：`model.bind_tools()` 只给该分支的工具，
+  所以查询分支的模型根本看不到 `propose_booking`，不是靠提示词劝它别用
+  （`tests/test_ai_graph.py` 逐个分支断言过）。
+
+流式事件在 `user_message` 之后、第一个 `token` 之前多了一个 `route`：
+
+```
+event: route
+data: {"type": "route", "intent": "booking", "label": "办理预约", "confidence": 0.95, "seq": 2}
+```
+
+前端目前忽略这个事件（不加也能正常跑），需要显示「正在办理预约」之类的标签时
+直接用 `intent` / `label`。`POST /api/ai/chat`（非流式）在响应的 `data.route`
+里给出同样的三项。
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.agent_smoke   # 7 句典型话术，打印判定与回答
+```
+
+代价与边界：每轮多一次模型调用（约 +0.3~0.6s），换来的是每分支提示词更短、
+工具更少、判错时也有兜底；路由只看单轮 + 6 条历史，不做跨轮计划
+（「先给我查查周三，再订」会先答查询，下一轮再进预约），一句话同时跨两类时
+按 `booking` 优先。
 
 ## 知识库检索（Milvus + 混合检索）
 
