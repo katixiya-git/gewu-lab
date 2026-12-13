@@ -33,7 +33,7 @@ jobs:
           python -m pip install -r requirements.txt -r requirements-dev.txt
 
       - name: 运行测试
-        # 需要真实 Redis 的 3 个用例会自动跳过（缺 GEWU_TEST_REDIS_URL）
+        # 需要真实 Redis / Milvus 的集成用例会自动跳过（缺 GEWU_TEST_REDIS_URL、GEWU_TEST_MILVUS_URI）
         run: python -m pytest -q
 
   frontend:

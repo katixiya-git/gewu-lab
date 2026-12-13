@@ -99,10 +99,24 @@ async def test_search_uses_settings_and_explicit_top_k():
     assert store.last_call["top_k"] == 2
 
 
-def test_default_store_is_process_singleton():
-    assert get_kb_store() is get_kb_store()
-    service = KnowledgeService(embedder=FakeEmbedder())
-    assert service.store is get_kb_store()
+def test_default_store_is_process_singleton(monkeypatch):
+    # 用不联网的假客户端，只验证「lru_cache 进程单例」这一行为；
+    # 真连 Milvus 会让 CI 与干净检出（无 .env、127.0.0.1 不通）直接失败。
+    import pymilvus
+
+    class StubClient:
+        def __init__(self, *args, **kwargs):
+            self.init_args = (args, kwargs)
+
+    monkeypatch.setattr(pymilvus, "MilvusClient", StubClient)
+    get_kb_store.cache_clear()
+    try:
+        first = get_kb_store()
+        assert get_kb_store() is first
+        service = KnowledgeService(embedder=FakeEmbedder())
+        assert service.store is first
+    finally:
+        get_kb_store.cache_clear()
 
 
 def test_dependency_returns_cached_service(monkeypatch):
