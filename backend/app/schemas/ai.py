@@ -86,6 +86,22 @@ class BookingCard(CamelModel):
     )
 
 
+class RouteInfo(CamelModel):
+    """本轮意图判定结果。
+
+    路由节点在回答之前跑一次，决定这句话该交给哪条分支处理。下发给前端
+    是为了让用户看到「已识别：办理预约」这类提示，也方便排查「明明想预约
+    却被当成查询」的问题。
+
+    字段与 ``ChatStreamEvent`` 上的同名事件一致；``reason`` 不进前端
+    （它只给日志看），所以这里没有这个字段。
+    """
+
+    intent: str = Field(description="booking / query / knowledge / general")
+    label: str = Field(description="意图的中文名，如「办理预约」")
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0, description="判定把握，0 到 1")
+
+
 class ChatReply(CamelModel):
     """非流式对话的返回值。"""
 
@@ -98,10 +114,14 @@ class ChatReply(CamelModel):
         default=None,
         description="本轮生成的预约卡片；没有则说明模型没走预约流程",
     )
+    route: RouteInfo | None = Field(
+        default=None,
+        description="本轮意图判定结果；老客户端可以忽略这个字段",
+    )
 
 
 class ChatStreamEvent(CamelModel):
-    """SSE 事件：user_message / token / tool_call / tool / booking_card / error / done。
+    """SSE 事件：user_message / route / token / tool_call / tool / booking_card / error / done。
 
     路由层是直接把 dict ``json.dumps`` 下发的，不走这个模型；它只用于说明
     事件字段，免得前后端各自记一份。
@@ -109,6 +129,8 @@ class ChatStreamEvent(CamelModel):
     各事件长什么样（``seq`` 都从 1 递增）：
 
     - ``user_message``：``{content}``，回显用户这句已进服务端会话；
+    - ``route``：``{intent, label, confidence}``，本轮判给了哪条分支，
+      位置在 user_message 之后、第一个 token 之前；
     - ``token``：``{content}``，模型吐出的增量文字，前端往气泡尾部追加；
     - ``tool_call``：``{names}``，模型准备调哪些工具；
     - ``tool``：``{name, ok}``，某个工具执行完了，成败在这里；
@@ -117,7 +139,9 @@ class ChatStreamEvent(CamelModel):
     - ``done``：本轮结束，前端据此把「正在输入…」收起来。
     """
 
-    type: Literal["user_message", "token", "tool_call", "tool", "booking_card", "error", "done"]
+    type: Literal[
+        "user_message", "route", "token", "tool_call", "tool", "booking_card", "error", "done"
+    ]
     seq: int = Field(default=0, description="事件序号，从 1 递增；跳号说明中间有事件没收到")
     content: str | None = None
     names: list[str] = Field(default_factory=list)
@@ -128,3 +152,6 @@ class ChatStreamEvent(CamelModel):
         default=None,
         description="type=booking_card 时下发的预约卡片",
     )
+    intent: str | None = Field(default=None, description="type=route 时的意图代号")
+    label: str | None = Field(default=None, description="type=route 时的意图中文名")
+    confidence: float | None = Field(default=None, description="type=route 时的判定把握")

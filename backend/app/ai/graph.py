@@ -1,95 +1,86 @@
-"""LangGraph 对话图：模型 ↔ 工具循环。
+"""LangGraph 对话图：先判意图，再进对应分支。
 
-这是整个 AI 链路的「大脑」。把一次对话想成一条流水线：用户说一句话，
-图里的节点按边一个个跑，跑到没有工具要调了才结束。
+改造前是一张「模型 ↔ 工具」的循环图，八个工具全绑在一个模型上；
+现在换成路由式工作流：
 
-本例只有两个节点：
+    START → router ─┬→ booking    → END   （办理预约、生成卡片）
+                    ├→ query      → END   （查实验室 / 设备 / 空档 / 我的预约）
+                    ├→ knowledge  → END   （手册、制度、安全规范）
+                    └→ general    → END   （闲聊、越界、意图不明时追问）
 
-- ``agent``：把「系统提示 + 历史消息」发给模型。模型要么直接回答，
-  要么发起一次工具调用（比如「帮我查查明天的人工智能实验室」→
-  模型自己决定调 ``find_free_slots``）。
-- ``tools``：真正执行模型选中的工具，把返回值包成 ``ToolMessage``
-  追加到消息列表里，然后回到 ``agent`` 让模型接着说话。
+三个角色分工清楚：
 
-所以「模型思考 → 调工具 → 拿结果 → 再思考」这个循环是靠边来完成的：
-``agent`` 有条件边（``tools_condition``）判断最后一条 AI 消息里有没有
-``tool_calls``——有就走去 ``tools``，没有就直接结束。
+- ``router`` 节点只做分类，调一次结构化输出，把结果写进 ``state["route"]``；
+- 条件边按意图选分支，跳转逻辑只有一个函数（``_pick_branch``），
+  想加一条分支 = 在 ``branches.BRANCH_SPECS`` 里加一项；
+- 四条分支是独立子图（见 ``branches.py``），各自有提示词与工具白名单，
+  消息通过 ``add_messages`` 并回父状态，所以「分支说过的话」不会丢。
+
+为什么不把 router 也做成「让模型自己决定调哪个工具」：那样路由失败时
+没有任何可检查的产物。现在每轮都有一条 ``route`` 记录（意图、置信度、
+理由），既能推给前端，也能在日志里复盘「这轮为什么走错」。
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from typing import Any
 
-from langchain_core.messages import SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.graph import START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.graph import END, START, StateGraph
 
-from app.ai.agent_tools import AGENT_TOOLS
+from app.ai.branches import BRANCH_SPECS, build_branch
 from app.ai.llm import get_chat_model
-from app.ai.prompts import render_system_prompt
-
-# 中国没有夏令时，直接用固定 UTC+8，省掉 Windows 上缺失的 tzdata 依赖。
-SHANGHAI = timezone(timedelta(hours=8), name="CST")
-_WEEKDAYS = "一二三四五六日"
+from app.ai.router import RouteDecision, decide
+from app.ai.state import INTENT_GENERAL, AgentState
 
 
-def _runtime_context(config: RunnableConfig) -> str:
-    """拼运行时上下文：当前时间与用户姓名。
+def _pick_branch(state: AgentState) -> str:
+    """条件边：读 router 写下的意图，返回接下来要跑的分支节点名。
 
-    为什么每次调用都要现拼：日期、星期这类信息是「会变」的，
-    如果写死在系统提示词里，第二天用户问「明天」就算错了。
-    ``config`` 由 LangGraph 逐节点传进来，相当于一个随请求流动的
-    「背包」，里面放着这次请求的会话 id、用户 id 等信息。
+    兜底很重要：状态里没有 route（理论上不会发生）或者意图不在
+    ``BRANCH_SPECS`` 里时，宁可走 general，也不要让图走不通。
     """
-    now = datetime.now(SHANGHAI)
-    lines = [f"当前时间：{now:%Y-%m-%d %H:%M}（周{_WEEKDAYS[now.weekday()]}）"]
-    user_name = (config.get("configurable") or {}).get("user_name")
-    if user_name:
-        lines.append(f"当前用户：{user_name}")
-    return "\n".join(lines)
+    route = state.get("route") or {}
+    intent = route.get("intent")
+    return intent if intent in BRANCH_SPECS else INTENT_GENERAL
 
 
-def build_agent_graph(checkpointer: BaseCheckpointSaver):
+def build_agent_graph(checkpointer: BaseCheckpointSaver, model: Any | None = None):
     """编译对话图。
-
-    「编译」是 LangGraph 的术语：把节点、边组装成能直接跑的图对象，
-    并把会话存储（checkpointer）挂上去。编译一次、复用多次。
 
     Args:
         checkpointer: 会话状态存储；生产环境是 Redis，测试可传内存实现。
-            它负责每轮结束后把消息列表存下来，下一轮再自动读回来——
-            这就是「AI 记得上文」的实现方式，而不是前端每次把历史塞回来。
+            它负责每轮结束后把消息列表存下来，下一轮再自动读回来。
+        model: 可选的对话模型（测试注入用）；不传就用进程单例
+            ``get_chat_model()``。
 
     Returns:
-        CompiledStateGraph: 可直接 ``ainvoke``（一次性拿全部结果）或
+        CompiledStateGraph: 可直接 ``ainvoke``（拿全部结果）或
         ``astream``（边跑边吐）的图。
     """
-    # bind_tools 把 8 个工具的「名字 + 参数 + 说明」告诉模型。
-    # 模型本身不会执行函数的，它只是在回复里说「我要调 find_free_slots，
-    # 参数是 lab_id=3, day=2026-11-15」，真正执行的是下面的 tools 节点。
-    model = get_chat_model().bind_tools(AGENT_TOOLS)
+    chat_model = model or get_chat_model()
+    # 路由判定复用一个「结构化输出」包装器：每轮重新包装会多一次对象构造，
+    # 也让日志里的 run 名字乱掉。
+    router_runnable = chat_model.with_structured_output(RouteDecision)
 
-    async def call_model(state: MessagesState, config: RunnableConfig):
-        """``agent`` 节点的实现：调一次模型，把回复追加进状态。"""
-        # 系统提示词是「每轮现拼」的，不写进 checkpointer：
-        # 否则当前时间会随着对话越堆越多，模型会看到十几条互相矛盾的「现在」。
-        messages = [SystemMessage(render_system_prompt(_runtime_context(config))), *state["messages"]]
-        response = await model.ainvoke(messages)
-        return {"messages": [response]}
+    async def route_node(state: AgentState, config: RunnableConfig):
+        """router 节点：判定意图并写进状态（同时会被流式事件读走）。"""
+        route = await decide(router_runnable, list(state["messages"]))
+        return {"route": route}
 
-    # MessagesState 是 LangGraph 内置的状态结构，只有一个 messages 字段；
-    # 节点返回 {"messages": [...]} 时会被「追加」而不是覆盖。
-    graph = StateGraph(MessagesState)
-    graph.add_node("agent", call_model)
-    # ToolNode 是预置节点：读上一条 AI 消息里的 tool_calls，逐个执行工具，
-    # 把结果包成 ToolMessage。工具抛异常时它也会生成一条带 status="error" 的
-    # ToolMessage，所以模型能看到「工具失败了」并自己决定怎么回复。
-    graph.add_node("tools", ToolNode(AGENT_TOOLS))
-    graph.add_edge(START, "agent")
-    # 条件边：模型没调工具就走 END，调了工具就去 tools 节点。
-    graph.add_conditional_edges("agent", tools_condition)
-    # 工具跑完必须回到模型，让模型根据结果组织自然语言回答。
-    graph.add_edge("tools", "agent")
+    graph = StateGraph(AgentState)
+    graph.add_node("router", route_node)
+
+    for spec in BRANCH_SPECS.values():
+        # 子图当节点用：把编译好的 StateGraph 直接挂上来，
+        # 子图内部是自己的一小段「agent ↔ tools」循环。
+        graph.add_node(spec.intent, build_branch(spec, chat_model))
+        # 分支跑完就结束整轮：分支之间不串联，避免「路由对了却越走越远」。
+        graph.add_edge(spec.intent, END)
+
+    graph.add_edge(START, "router")
+    vertex_map = {spec.intent: spec.intent for spec in BRANCH_SPECS.values()}
+    graph.add_conditional_edges("router", _pick_branch, vertex_map)
+
     return graph.compile(checkpointer=checkpointer)

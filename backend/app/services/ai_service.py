@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
@@ -25,7 +25,7 @@ from redis.exceptions import RedisError
 
 from app.ai.client import AiNotConfiguredError
 from app.config import Settings, get_settings
-from app.schemas.ai import BookingCard, ChatReply, ChatUsage
+from app.schemas.ai import BookingCard, ChatReply, ChatUsage, RouteInfo
 
 # 生成预约卡片的工具名：它成功返回时，本轮对话会多推一个 booking_card 事件
 BOOKING_TOOL = "propose_booking"
@@ -101,6 +101,78 @@ def _card_from_tool(message: ToolMessage) -> dict[str, Any] | None:
         return None
     # conflict 单独提出来：前端要用它决定提交后的提示语气（普通成功 vs 冲突待协调）。
     return {**card, "conflict": bool(payload.get("conflict"))}
+
+
+def _route_info(route: Any) -> RouteInfo | None:
+    """把状态里的 ``route`` 收敛成前端要的 ``RouteInfo``。
+
+    ``state["route"]`` 里还带着只给日志看的 ``reason``，这里只取三个字段，
+    免得把内部推理（比如「置信度不足，原判定 booking」）泄给用户。
+    """
+    if not isinstance(route, dict):
+        return None
+    intent = route.get("intent")
+    if not intent:
+        return None
+    try:
+        confidence = round(float(route.get("confidence") or 0.0), 2)
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return RouteInfo(
+        intent=str(intent),
+        label=str(route.get("label") or intent),
+        confidence=max(0.0, min(1.0, confidence)),
+    )
+
+
+def _message_events(update: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """把一条节点更新里的消息翻译成 tool_call / tool / booking_card 事件。"""
+    for item in update.get("messages") or []:
+        if isinstance(item, AIMessage) and item.tool_calls:
+            # 模型决定调工具了：先把名字播出去，前端显示「查询空闲时段」之类的进度。
+            names = [call.get("name") for call in item.tool_calls]
+            yield {"type": "tool_call", "names": [name for name in names if name]}
+        elif isinstance(item, ToolMessage):
+            # 工具执行完了：先报成败，再单独推卡片（如果有）。
+            yield {
+                "type": "tool",
+                "name": item.name,
+                "ok": getattr(item, "status", "success") != "error",
+            }
+            card = _card_from_tool(item)
+            if card:
+                # 卡片要能被路由层直接 json.dumps，这里只放纯 dict
+                yield {"type": "booking_card", "card": card}
+
+
+def _update_events(node: str, update: Any) -> Iterator[dict[str, Any]]:
+    """把一次 ``updates`` 载荷翻译成事件，兼容分支子图的嵌套形态。
+
+    单图时代载荷形如 ``{"agent": {...}}``；现在分支是子图，
+    同一份东西会被多包一层：``{"booking": {"agent": {...}}}``。
+    这里用「有 ``messages`` 就是叶子、否则往下钻」的判断同时兼容两种形态，
+    ``router`` 节点的 ``{"route": {...}}`` 则是另一种叶子。
+    """
+    if not isinstance(update, dict):
+        return
+
+    route = update.get("route")
+    if isinstance(route, dict):
+        info = _route_info(route)
+        if info is not None:
+            yield {
+                "type": "route",
+                "intent": info.intent,
+                "label": info.label,
+                "confidence": info.confidence,
+            }
+
+    if "messages" in update:
+        yield from _message_events(update)
+        return
+
+    for inner_node, inner_update in update.items():
+        yield from _update_events(inner_node, inner_update)
 
 
 class AiService:
@@ -229,6 +301,8 @@ class AiService:
             tools=tools,
             thread_id=thread_id,
             booking_card=BookingCard.model_validate(card) if card else None,
+            # 路由结果由 router 节点写进状态；没有就保持 None（老行为不变）。
+            route=_route_info(result.get("route")),
         )
 
     async def stream_chat(
@@ -303,31 +377,12 @@ class AiService:
                         if text:
                             yield {"type": "token", "content": text}
                 elif mode == "updates":
-                    # payload 形如 {"agent": {...}} 或 {"tools": {...}}，
-                    # 键是节点名，值是这个节点写回状态的内容。
+                    # payload 形如 {"router": {"route": ...}} 或
+                    # {"booking": {"agent": {"messages": [...]}}}（分支是子图，多包一层）。
+                    # _update_events 负责把这两种形态统一翻译成事件。
                     for node, update in (payload or {}).items():
-                        if not isinstance(update, dict):
-                            continue
-                        for item in update.get("messages", []):
-                            if node == "agent" and isinstance(item, AIMessage) and item.tool_calls:
-                                # 模型决定调工具了：先把名字播出去，前端显示
-                                # 「查询空闲时段」之类的进度条。
-                                names = [call.get("name") for call in item.tool_calls]
-                                yield {
-                                    "type": "tool_call",
-                                    "names": [name for name in names if name],
-                                }
-                            elif node == "tools" and isinstance(item, ToolMessage):
-                                # 工具执行完了：先报成败，再单独推卡片（如果有）。
-                                yield {
-                                    "type": "tool",
-                                    "name": item.name,
-                                    "ok": getattr(item, "status", "success") != "error",
-                                }
-                                card = _card_from_tool(item)
-                                if card:
-                                    # 卡片要能被路由层直接 json.dumps，这里只放纯 dict
-                                    yield {"type": "booking_card", "card": card}
+                        for event in _update_events(node, update):
+                            yield event
         except (APITimeoutError, APIError):
             # 模型侧异常（超时、限流、鉴权失败）：给出可读提示，本轮就此结束。
             yield {"type": "error", "message": "模型调用超时或失败，请稍后重试"}
