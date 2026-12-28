@@ -91,8 +91,8 @@ AI 链路的代码集中在 `backend/app/ai/`（`state.py` 状态与意图、`ro
 
 ## 快速开始
 
-前置：Python 3.12、Node.js 22.18+ 或 24.12+、MySQL 8、Redis（普通版即可，存 AI 会话状态）、
-Milvus 3.0（知识库向量库；已有实例则只改 `MILVUS_URI`，没有可用 `milvus-standalone` 的 docker-compose 起一个）。
+前置：Python 3.12、Node.js 22.18+ 或 24.12+、MySQL 8、Redis 8+（内置 RediSearch；或用 Redis Stack，LangGraph checkpoint 需要）、
+Milvus 3.0（知识库向量库；已有实例则只改 `MILVUS_URI`，没有可直接用仓库根目录的 `docker compose up -d --build` 一键起，见[生产部署](#生产部署docker-compose)）。
 
 ### 后端
 
@@ -143,6 +143,22 @@ cd backend
 Milvus 连不上时只有知识库相关接口返回 503，业务接口照常。
 
 完整的配置项说明见 [backend/README.md](backend/README.md)。
+
+## 生产部署（Docker Compose）
+
+仓库自带 `backend/Dockerfile`、`frontend/Dockerfile`、`frontend/nginx.conf`、`docker-compose.yml` 与 `.env.example`；一条命令拉起 MySQL 8、Redis 8、Milvus 3.0（etcd + MinIO + standalone）、后端与 Nginx 前端：
+
+```bash
+cp .env.example .env    # Windows PowerShell: Copy-Item .env.example .env
+# 编辑 .env：修改数据库/JWT 密码，填 AI_API_KEY（AI 对话与知识库需要）
+docker compose up -d --build
+docker compose exec backend python -m scripts.build_kb   # 首次构建知识库（需要 AI_API_KEY，联网调用 embedding）
+```
+
+- 访问 <http://localhost:3000>，默认账号 `admin / 123456`、`student / 123456`（上线前请修改）。
+- 健康检查：`curl http://127.0.0.1:18000/hello`；Milvus WebUI：<http://127.0.0.1:9091>。
+- 中间件端口只绑定 `127.0.0.1`（MySQL 3307、Redis 6380、Milvus 19530、后端 18000），只有前端 3000 对外。
+- 完整说明（环境变量、持久化卷、备份恢复、改用外部 MySQL/Redis/Milvus、故障排查）见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 ## 测试
 

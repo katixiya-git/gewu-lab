@@ -1,0 +1,186 @@
+name: gewu-lab
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: gewu-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请复制 .env.example 为 .env 并设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-gewu}
+      MYSQL_USER: ${GEWU_DB_USER:-gewu}
+      MYSQL_PASSWORD: ${GEWU_DB_PASSWORD:?请设置 GEWU_DB_PASSWORD}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "127.0.0.1:${GEWU_MYSQL_PORT:-3307}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  redis:
+    # LangGraph checkpoint 需要 RediSearch（Redis Stack / Redis 8+），官方 redis:8 镜像已内置
+    image: redis:8-alpine
+    container_name: gewu-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${GEWU_REDIS_PORT:-6380}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.25
+    container_name: gewu-etcd
+    restart: unless-stopped
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    volumes:
+      - etcd_data:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  minio:
+    # MinIO 只在内网提供服务，默认账号 minioadmin/minioadmin（与 Milvus 默认一致）
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    container_name: gewu-minio
+    restart: unless-stopped
+    command: minio server /minio_data --console-address ":9001"
+    volumes:
+      - minio_data:/minio_data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  milvus-volume-init:
+    # Milvus 3.0.8 以非 root 用户运行，先在数据卷里修正目录属主（一次性任务）
+    image: milvusdb/milvus:v3.0.8
+    container_name: gewu-milvus-volume-init
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        marker="/var/lib/milvus/.milvus-volume-owner-$$(id -u milvus)-$$(id -g milvus)"
+        if [ ! -e "$$marker" ]; then
+          chown -R milvus:milvus /var/lib/milvus
+          touch "$$marker"
+        fi
+    volumes:
+      - milvus_data:/var/lib/milvus
+
+  milvus:
+    image: milvusdb/milvus:v3.0.8
+    container_name: gewu-milvus
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    volumes:
+      - milvus_data:/var/lib/milvus
+    ports:
+      - "127.0.0.1:${GEWU_MILVUS_PORT:-19530}:19530"
+      - "127.0.0.1:${GEWU_MILVUS_WEBUI_PORT:-9091}:9091"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      timeout: 20s
+      retries: 5
+      start_period: 90s
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      milvus-volume-init:
+        condition: service_completed_successfully
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: gewu-lab-backend:local
+    container_name: gewu-backend
+    restart: unless-stopped
+    environment:
+      DB_HOST: ${GEWU_DB_HOST:-mysql}
+      DB_PORT: ${GEWU_DB_PORT:-3306}
+      DB_USER: ${GEWU_DB_USER:-gewu}
+      DB_PASSWORD: ${GEWU_DB_PASSWORD:?请设置 GEWU_DB_PASSWORD}
+      DB_NAME: ${MYSQL_DATABASE:-gewu}
+      REDIS_URL: ${GEWU_REDIS_URL:-redis://redis:6379/0}
+      AI_ENABLED: ${AI_ENABLED:-true}
+      AI_BASE_URL: ${AI_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-qwen-plus}
+      MILVUS_URI: ${GEWU_MILVUS_URI:-http://milvus:19530}
+      MILVUS_TOKEN: ${MILVUS_TOKEN:-}
+      KB_DOCS_DIR: docs/knowledge
+      JWT_SECRET: ${JWT_SECRET:?请设置 JWT_SECRET（建议随机长字符串）}
+      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}"
+      UPLOAD_DIR: uploads
+    ports:
+      - "127.0.0.1:${GEWU_BACKEND_PORT:-18000}:8000"
+    volumes:
+      - uploads_data:/app/backend/uploads
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/hello', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    image: gewu-lab-frontend:local
+    container_name: gewu-frontend
+    restart: unless-stopped
+    ports:
+      - "${GEWU_HTTP_PORT:-3000}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  mysql_data:
+  redis_data:
+  etcd_data:
+  minio_data:
+  milvus_data:
+  uploads_data:
